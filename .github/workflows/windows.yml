@@ -1,0 +1,157 @@
+name: Windows
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: Win32
+            wx_lib: vc_lib
+            pdfium: x86
+            pdfium_sha256: 74cbc5700a3fbaafec97e057ca12ea94324b1d436e47e521e804e3bd599c3974
+          - arch: x64
+            wx_lib: vc_x64_lib
+            pdfium: x64
+            pdfium_sha256: b46b10dba6b8a16b0fc8e261791147e660c470dc4aec08f6203b5086b2a33843
+    env:
+      ARCH: ${{ matrix.arch }}
+      WX_ROOT: ${{ github.workspace }}/wxWidgets-3.2.8.1
+      WX_LIB: ${{ github.workspace }}/wx-build/lib/${{ matrix.wx_lib }}
+      PDFIUM_ROOT: ${{ github.workspace }}/pdfium
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@v6
+        id: wx
+        with:
+          path: |
+            ${{ env.WX_ROOT }}/include
+            ${{ env.WX_ROOT }}/docs/*.txt
+            ${{ env.WX_LIB }}
+          key: wxWidgets-3.2.8.1-vs2022-static-md-${{ matrix.arch }}-1
+
+      - name: Build wxWidgets
+        if: steps.wx.outputs.cache-hit != 'true'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          curl.exe -fLsS --retry 3 -o wx.tar.bz2 https://github.com/wxWidgets/wxWidgets/releases/download/v3.2.8.1/wxWidgets-3.2.8.1.tar.bz2
+          if ((Get-FileHash wx.tar.bz2).Hash -ne 'ad0cf6c18815dcf1a6a89ad3c3d21a306cd7b5d99a602f77372ef1d92cb7d756') {
+            throw 'wxWidgets archive checksum mismatch'
+          }
+          python -m tarfile -e wx.tar.bz2 .
+          cmake -S $env:WX_ROOT -B wx-build -G 'Visual Studio 17 2022' -A $env:ARCH `
+            -DwxBUILD_SHARED=OFF -DwxBUILD_USE_STATIC_RUNTIME=OFF -DwxBUILD_MSVC_MULTIPROC=ON `
+            -DwxBUILD_INSTALL=OFF -DwxBUILD_SAMPLES=OFF -DwxBUILD_TESTS=OFF
+          cmake --build wx-build --config Release --target wxcore wxexpat --parallel 3
+
+      - name: Get PDFium 5323
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          curl.exe -fLsS --retry 3 -o pdfium.tgz https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/5323/pdfium-win-${{ matrix.pdfium }}.tgz
+          if ((Get-FileHash pdfium.tgz).Hash -ne '${{ matrix.pdfium_sha256 }}') {
+            throw 'PDFium archive checksum mismatch'
+          }
+          python -m tarfile -e pdfium.tgz $env:PDFIUM_ROOT
+
+      - name: Build AirSpool
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B build -G 'Visual Studio 17 2022' -A $env:ARCH `
+            "-DwxWidgets_ROOT_DIR=$env:WX_ROOT" "-DwxWidgets_LIB_DIR=$env:WX_LIB" `
+            -DwxWidgets_CONFIGURATION=mswu -DwxWidgets_USE_REL_AND_DBG=OFF `
+            "-DPDFIUM_ROOT=$env:PDFIUM_ROOT" -DBUILD_TESTING=ON
+          cmake --build build --config Release --parallel
+
+      - name: Run tests
+        run: |
+          if ((Get-Service Spooler).StartType -eq 'Disabled') {
+            Set-Service Spooler -StartupType Manual
+          }
+          Start-Service Spooler
+          if (!(Get-Printer)) {
+            Add-PrinterDriver -Name 'Generic / Text Only'
+            Add-Printer -Name 'AirSpool Test' -DriverName 'Generic / Text Only' -PortName 'FILE:'
+          }
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error
+
+      - name: Package binaries and licenses
+        run: |
+          $dir = 'build/Release'
+          foreach ($file in 'AirSpool.exe','AirSpoolService.exe','AirSpoolServiceControl.exe','pdfium.dll','msvcp140.dll','vcruntime140.dll','ucrtbase.dll') {
+            if (!(Test-Path "$dir/$file")) { throw "Missing $file" }
+          }
+          New-Item -ItemType Directory "$dir/licenses"
+          Copy-Item LICENSE,README.md $dir
+          Copy-Item third_party/mdnsresponder/LICENSE "$dir/licenses/mDNSResponder.txt"
+          Copy-Item "$env:PDFIUM_ROOT/LICENSE" "$dir/licenses/PDFium.txt"
+          Copy-Item "$env:WX_ROOT/docs/licence.txt" "$dir/licenses/wxWidgets.txt"
+          Copy-Item "$env:WX_ROOT/docs/lgpl.txt" "$dir/licenses/"
+          Compress-Archive -Path "$dir/*.exe","$dir/*.dll","$dir/LICENSE","$dir/README.md","$dir/licenses" `
+            -DestinationPath "AirSpool-$env:ARCH.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: AirSpool-${{ matrix.arch }}.zip
+          archive: false
+          if-no-files-found: error
+
+  nightly:
+    needs: build
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: airspool-nightly
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: AirSpool-*.zip
+          merge-multiple: true
+          skip-decompress: true
+      - name: Publish nightly prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          files=(AirSpool-Win32.zip AirSpool-x64.zip)
+          for file in "${files[@]}"; do unzip -tq "$file"; done
+          head_sha=$(gh api "repos/$GH_REPO/git/ref/heads/$GITHUB_REF_NAME" --jq '.object.sha')
+          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+            echo "Skipping superseded build $GITHUB_SHA."
+            exit 0
+          fi
+          repo_url="$GITHUB_SERVER_URL/$GH_REPO"
+          notes=$(
+            echo "Unstable AirSpool builds from $GH_REPO@$GITHUB_SHA."
+            echo
+            echo "This prerelease is updated automatically after successful default-branch builds."
+            echo
+            for file in "${files[@]}"; do
+              echo "- [$file]($repo_url/releases/download/nightly/$file)"
+            done
+            echo
+            echo "Source and build instructions: $repo_url/tree/$GITHUB_SHA"
+          )
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release upload nightly "${files[@]}" --clobber
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true --silent
+            gh release edit nightly --prerelease --notes "$notes"
+          else
+            gh release create nightly "${files[@]}" --target "$GITHUB_SHA" --prerelease --title 'AirSpool Nightly' --notes "$notes"
+          fi
