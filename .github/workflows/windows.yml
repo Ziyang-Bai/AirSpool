@@ -76,6 +76,8 @@ jobs:
           cmake --build build --config Release --parallel
 
       - name: Run tests
+        env:
+          AIRSPOOL_TEST_MDNS: '1'
         run: |
           if ((Get-Service Spooler).StartType -eq 'Disabled') {
             Set-Service Spooler -StartupType Manual

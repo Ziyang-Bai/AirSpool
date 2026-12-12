@@ -131,7 +131,8 @@ private:
         domainname domain{};
         ServiceRecordSet service{};
         AuthRecord subtype{};
-        std::vector<std::uint8_t> txt;
+        std::unique_ptr<RData, decltype(&mDNSPlatformMemFree)> txt_storage{
+            nullptr, mDNSPlatformMemFree};
     };
 
     static void core_callback(mDNS*, mStatus) {}
@@ -245,7 +246,16 @@ private:
                 registration->base_name = dns_label(
                     "AirSpool - " + wide_to_utf8(printer.name),
                     "AirSpool - " + printer.resource_id);
-                registration->txt = build_airprint_txt(printer, true);
+                const auto txt = build_airprint_txt(printer, true);
+                const auto txt_size = static_cast<mDNSu16>(txt.size());
+                // mDNS_RegisterService expects caller-owned storage for oversized TXT records.
+                if (txt_size > StandardAuthRDSize) {
+                    registration->txt_storage.reset(static_cast<RData*>(
+                        mDNSPlatformMemAllocateClear(
+                            static_cast<mDNSu32>(sizeofRDataHeader + txt_size))));
+                    if (!registration->txt_storage) throw std::bad_alloc();
+                    registration->txt_storage->MaxRDLength = txt_size;
+                }
                 if (!MakeDomainLabelFromLiteralString(
                         &registration->name,
                         registration->base_name.c_str()) ||
@@ -286,9 +296,9 @@ private:
                     &registration->domain,
                     nullptr,
                     mDNSOpaque16fromIntVal(port),
-                    nullptr,
-                    registration->txt.data(),
-                    static_cast<mDNSu16>(registration->txt.size()),
+                    registration->txt_storage.get(),
+                    txt.data(),
+                    txt_size,
                     &registration->subtype,
                     1,
                     mDNSInterface_Any,

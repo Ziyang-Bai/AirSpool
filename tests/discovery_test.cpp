@@ -106,13 +106,22 @@ int main() {
         try {
             std::unique_ptr<airspool::IDiscoveryPublisher> publisher =
                 airspool::make_embedded_discovery_publisher();
-            publisher->publish({printer}, 8631);
+            auto large = printer;
+            large.name = L"Test Printer with Long Driver Name";
+            large.driver_name = std::wstring(100, L'X');
+            large.resource_id = "long-driver";
+            large.uuid = "22222222-2222-2222-2222-222222222222";
+            publisher->publish({printer, large}, 8631);
             std::this_thread::sleep_for(std::chrono::milliseconds(750));
             const auto status = publisher->status();
             publisher->stop();
-            if (status.size() != 1 || !status[0].error.empty() ||
-                status[0].registered_name.empty()) {
-                return fail("live embedded mDNS registration failed");
+            if (status.size() != 2) {
+                return fail("missing embedded mDNS registration");
+            }
+            for (const auto& entry : status) {
+                if (!entry.error.empty() || entry.registered_name.empty()) {
+                    return fail("live embedded mDNS registration failed");
+                }
             }
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
